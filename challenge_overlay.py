@@ -221,11 +221,15 @@ class App:
             self.noter("Ligne de vue")
             self.montrer("Reste en ligne de vue d'un ennemi", "#b3261e")
             return
+        tour_adverse = self.absent >= 2
         ref, btn = self.ref, self.grab(self.cfg["tour"])
         if cv2.absdiff(ref, btn).mean() < 30:
             self.absent = 0
         else:
             self.absent += 1
+        if tour_adverse and self.absent == 0:
+            self.depart = None
+            self.precedent = None
         vue = self.grab(self.cfg["pm"])
         gros = cv2.resize(vue, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
         self.photo = tk.PhotoImage(data=base64.b64encode(cv2.imencode(".png", gros)[1].tobytes()))
