@@ -127,6 +127,25 @@ def ajuster_ellipse(points):
     rx, ry = echelle * np.sqrt(k/a), echelle * np.sqrt(k/b)
     return centre[0] + echelle*cx, centre[1] + echelle*cy, rx, ry
 
+def ajuster_ellipse_contrainte(points, rx, ry):
+    if len(points) < 20 or rx <= 0 or ry <= 0:
+        return None
+    centre = points.mean(axis=0)
+    echelle = max(1.0, np.abs(points - centre).max())
+    normalises = (points - centre) / echelle
+    x, y = normalises[:, 0], normalises[:, 1]
+    rx_n, ry_n = rx / echelle, ry / echelle
+    a, b = 1 / (rx_n * rx_n), 1 / (ry_n * ry_n)
+    matrice = np.column_stack((x, y, np.ones(len(points))))
+    cible = -(a*x*x + b*y*y)
+    try:
+        c, d, _ = np.linalg.lstsq(matrice, cible, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return None
+    cx, cy = -c / (2*a), -d / (2*b)
+    erreur = np.mean(np.abs(((x-cx)/rx_n)**2 + ((y-cy)/ry_n)**2 - 1))
+    return centre[0] + echelle*cx, centre[1] + echelle*cy, erreur
+
 def chiffre(img):
     f = forme(img)
     if f is None:
@@ -166,7 +185,7 @@ class App:
         if sys.platform == "win32":
             self.map_ov = tk.Toplevel(self.root)
             self.map_ov.overrideredirect(True)
-            self.map_ov.attributes("-topmost", True, "-transparentcolor", "black")
+            self.map_ov.attributes("-topmost", True, "-transparentcolor", "black", "-alpha", 0.8)
             self.map_canvas = tk.Canvas(self.map_ov, bg="black", highlightthickness=0, bd=0)
             self.map_canvas.pack(fill="both", expand=True)
             self.map_ov.withdraw()
@@ -178,6 +197,7 @@ class App:
         self.mon = None
         self.sct = mss.MSS()
         self.zone_jeu = None
+        self.rayon_reference = (33.0, 16.5)
         self.selection_active = False
         zone_path = BASE / "zone_jeu.json"
         if zone_path.exists():
@@ -400,32 +420,51 @@ class App:
         r16, g16, b16 = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
         masque_original = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
         masque = cv2.dilate(masque_original, np.ones((3, 3), np.uint8))
-        n, labels, stats, cents = cv2.connectedComponentsWithStats(masque)
+        n, labels, _, _ = cv2.connectedComponentsWithStats(masque)
         self.map_ov.geometry(f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}")
         self.map_canvas.delete("all")
-        trouve = False
+        candidats = []
         for i in range(1, n):
-            x, y, w, h, area = stats[i]
-            if area < 40 or w < 20 or h < 10 or not 0.6 < w / h < 6:
+            ys, xs = np.where((labels == i) & (masque_original > 0))
+            if len(xs) < 20:
+                continue
+            w, h = xs.max()-xs.min()+1, ys.max()-ys.min()+1
+            area = len(xs)
+            if area < 40 or w < 8 or h < 8 or not 0.3 < w / h < 6:
                 continue
             if area / (w * h) > 0.4:
                 continue
-            ys, xs = np.where((labels == i) & (masque_original > 0))
-            ajustement = ajuster_ellipse(np.column_stack((xs, ys)))
+            points = np.column_stack((xs, ys))
+            candidats.append(points)
+        references = []
+        for points in candidats:
+            ajustement = ajuster_ellipse(points)
             if ajustement is None:
                 continue
-            cx, cy, rx, ry = ajustement
-            if not (15 < rx < 250 and 5 < ry < 150 and 1.2 < rx / ry < 4):
+            _, _, rx, ry = ajustement
+            if 20 < rx < 100 and 8 < ry < 50 and 1.2 < rx / ry < 4:
+                references.append((rx, ry))
+        if references:
+            references.sort(key=lambda r: r[0])
+            self.rayon_reference = references[len(references)//2]
+        rx_ref, ry_ref = self.rayon_reference
+        trouve = False
+        for points in candidats:
+            ajustement = ajuster_ellipse_contrainte(points, rx_ref, ry_ref)
+            if ajustement is None:
+                continue
+            cx, cy, erreur = ajustement
+            if erreur > 0.4:
                 continue
             if not (-50 < cx < img.shape[1] + 50 and -50 < cy < img.shape[0] + 50):
                 continue
             cx += ox
             cy += oy
-            dx, dy = rx * 1.7, ry * 1.7
+            dx, dy = rx_ref * 1.7, ry_ref * 1.7
             for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
                 px, py = cx + sx * dx, cy + sy * dy
-                self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="")
-            self.map_canvas.create_oval(cx-rx*1.15, cy-ry*1.15, cx+rx*1.15, cy+ry*1.15, outline="red", width=2)
+                self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="", stipple="gray25")
+            self.map_canvas.create_oval(cx-rx_ref*1.15, cy-ry_ref*1.15, cx+rx_ref*1.15, cy+ry_ref*1.15, outline="red", width=2)
             trouve = True
         if trouve:
             self.map_ov.deiconify()
