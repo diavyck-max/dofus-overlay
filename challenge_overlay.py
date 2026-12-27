@@ -140,7 +140,20 @@ class App:
             u = ctypes.windll.user32
             h = u.GetParent(self.ov.winfo_id())
             u.SetWindowLongW(h, -20, u.GetWindowLongW(h, -20) | 0x80000 | 0x20 | 0x8000000)
+        self.map_ov = None
+        if sys.platform == "win32":
+            self.map_ov = tk.Toplevel(self.root)
+            self.map_ov.overrideredirect(True)
+            self.map_ov.attributes("-topmost", True, "-transparentcolor", "black")
+            self.map_canvas = tk.Canvas(self.map_ov, bg="black", highlightthickness=0, bd=0)
+            self.map_canvas.pack(fill="both", expand=True)
+            self.map_ov.withdraw()
+            self.map_ov.update_idletasks()
+            u = ctypes.windll.user32
+            h = u.GetParent(self.map_ov.winfo_id())
+            u.SetWindowLongW(h, -20, u.GetWindowLongW(h, -20) | 0x80000 | 0x20 | 0x8000000)
         self.cfg, self.ref = {}, None
+        self.mon = None
         self.sct = mss.MSS()
         self.depart = self.precedent = self.etat = None
         self.absent, self.vu_challenge, self.dernier = 0, 0.0, 0.0
@@ -171,6 +184,7 @@ class App:
             ecrire(BASE / "debug.png", vu)
             if not ok:
                 continue
+            self.mon = mon
             e = pm[3]
             def zone(x, y, w, h):
                 return dict(left=mon["left"]+int(x), top=mon["top"]+int(y), width=int(w), height=int(h))
@@ -199,24 +213,37 @@ class App:
             self.essai = time.time()
             if not self.localiser():
                 self.ov.withdraw()
+                if self.map_ov:
+                    self.map_ov.withdraw()
                 self.info.config(text="Jeu non repéré : attends ton tour en combat"); return
         if time.time() - self.dernier > 1.5:
             self.dernier = time.time()
             zone = self.grab(self.cfg["challenge"])
             # les deux bottes se ressemblent : on garde le logo le plus proche
             scores = {p.stem: cherche(zone, lire(p), (1.0, 0.9, 1.1))[0]
-                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png", LOGOS / "ldv.png") if p.exists()}
+                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png", LOGOS / "ldv.png", LOGOS / "prudent.png") if p.exists()}
             log.info("Pictos : %s", {k: round(v, 3) for k, v in scores.items()})
             nom = min(scores, key=scores.get)
             if scores[nom] < 0.06:
                 if nom != self.actif:
                     self.depart = self.etat = None
+                    if self.map_ov:
+                        self.map_ov.withdraw()
                 self.actif, self.vu_challenge = nom, time.time()
         if time.time() - self.vu_challenge > 5:
             self.ov.withdraw(); self.depart = self.etat = None
+            if self.map_ov:
+                self.map_ov.withdraw()
             if time.time() - self.vu_challenge > 20:
                 self.perdu = False
             self.info.config(text="Aucun challenge reconnu"); return
+        if self.actif == "prudent":
+            if self.map_ov is None:
+                self.montrer("Prudent : ne termine pas adjacent à un ennemi", "#b3261e")
+            else:
+                self.ov.withdraw()
+                self.analyser_prudent()
+            return
         if self.actif == "ldv":
             self.noter("Ligne de vue")
             self.montrer("Reste en ligne de vue d'un ennemi", "#b3261e")
@@ -275,6 +302,37 @@ class App:
             else:
                 self.noter(f"PM disponible {vals}")
                 self.montrer("👟 Utilise exactement 1 PM", "#1b7f3b")
+
+    def analyser_prudent(self):
+        if not self.mon:
+            return
+        img = self.grab(self.mon)
+        b, g, r = cv2.split(img)
+        r16, g16, b16 = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
+        masque = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
+        masque = cv2.dilate(masque, np.ones((3, 3), np.uint8))
+        n, _, stats, cents = cv2.connectedComponentsWithStats(masque)
+        self.map_ov.geometry(f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}")
+        self.map_canvas.delete("all")
+        trouve = False
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if area < 40 or w < 20 or h < 10 or not 1.4 < w / h < 4.5:
+                continue
+            cx, cy = cents[i]
+            rx, ry = w * 0.65, h * 0.8
+            self.map_canvas.create_oval(cx-rx, cy-ry, cx+rx, cy+ry, outline="red", width=2)
+            dx, dy = w * 0.8, h * 0.95
+            for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                px, py = cx + sx * dx, cy + sy * dy
+                cw, ch = dx * 0.75, dy * 0.85
+                self.map_canvas.create_line(px-cw, py, px+cw, py, fill="red", width=2)
+                self.map_canvas.create_line(px, py-ch, px, py+ch, fill="red", width=2)
+            trouve = True
+        if trouve:
+            self.map_ov.deiconify()
+        else:
+            self.map_ov.withdraw()
 
     def demander(self, img):
         """Affiche un chiffre inconnu à nommer (une seule fois par nombre)."""
