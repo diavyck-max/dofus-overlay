@@ -202,7 +202,6 @@ class App:
         self.prudent_sig_candidat = None
         self.prudent_sig_compteur = 0
         self.prudent_geo = None
-        self.prudent_derniere_zone = 0.0
         self.selection_active = False
         zone_path = BASE / "zone_jeu.json"
         if zone_path.exists():
@@ -303,6 +302,8 @@ class App:
                 self.montrer("Prudent : sélectionne la zone de jeu", "#b3261e")
             else:
                 self.ov.withdraw()
+                if not self.map_ov.winfo_ismapped():
+                    self.map_ov.deiconify()
                 self.analyser_prudent()
             return
         if self.actif == "ldv":
@@ -464,8 +465,6 @@ class App:
             cx += ox
             cy += oy
             zones.append((cx, cy))
-        if zones:
-            self.prudent_derniere_zone = time.time()
         signature = tuple(sorted((int(round(cx/5)*5), int(round(cy/5)*5)) for cx, cy in zones))
         signature += (round(rx_ref), round(ry_ref))
         if signature != self.prudent_sig_candidat:
@@ -473,13 +472,10 @@ class App:
             self.prudent_sig_compteur = 1
         else:
             self.prudent_sig_compteur += 1
-        visible = bool(zones)
         if signature != self.prudent_sig and self.prudent_sig_compteur < 3:
             return
-        if not visible and self.map_ov.winfo_ismapped() and time.time() - self.prudent_derniere_zone < 2.0:
-            return
         geo = f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}"
-        if signature == self.prudent_sig and self.prudent_geo == geo and bool(self.map_ov.winfo_ismapped()) == visible:
+        if signature == self.prudent_sig and self.prudent_geo == geo:
             return
         if geo != self.prudent_geo:
             self.map_ov.geometry(geo)
@@ -492,10 +488,6 @@ class App:
                     px, py = cx + sx * dx, cy + sy * dy
                     self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="", stipple="gray25")
             self.prudent_sig = signature
-        if visible:
-            self.map_ov.deiconify()
-        else:
-            self.map_ov.withdraw()
 
     def demander(self, img):
         """Affiche un chiffre inconnu à nommer (une seule fois par nombre)."""
