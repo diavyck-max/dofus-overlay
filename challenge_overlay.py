@@ -198,6 +198,9 @@ class App:
         self.sct = mss.MSS()
         self.zone_jeu = None
         self.rayon_reference = (33.0, 16.5)
+        self.prudent_sig = None
+        self.prudent_geo = None
+        self.prudent_derniere_zone = 0.0
         self.selection_active = False
         zone_path = BASE / "zone_jeu.json"
         if zone_path.exists():
@@ -421,8 +424,6 @@ class App:
         masque_original = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
         masque = cv2.dilate(masque_original, np.ones((3, 3), np.uint8))
         n, labels, _, _ = cv2.connectedComponentsWithStats(masque)
-        self.map_ov.geometry(f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}")
-        self.map_canvas.delete("all")
         candidats = []
         for i in range(1, n):
             ys, xs = np.where((labels == i) & (masque_original > 0))
@@ -448,7 +449,7 @@ class App:
             references.sort(key=lambda r: r[0])
             self.rayon_reference = references[len(references)//2]
         rx_ref, ry_ref = self.rayon_reference
-        trouve = False
+        zones = []
         for points in candidats:
             ajustement = ajuster_ellipse_contrainte(points, rx_ref, ry_ref)
             if ajustement is None:
@@ -460,13 +461,29 @@ class App:
                 continue
             cx += ox
             cy += oy
+            zones.append((cx, cy))
+        if zones:
+            self.prudent_derniere_zone = time.time()
+        signature = tuple(sorted((int(round(cx/5)*5), int(round(cy/5)*5)) for cx, cy in zones))
+        signature += (round(rx_ref), round(ry_ref))
+        visible = bool(zones)
+        if not visible and self.map_ov.winfo_ismapped() and time.time() - self.prudent_derniere_zone < 1.0:
+            return
+        geo = f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}"
+        if signature == self.prudent_sig and self.prudent_geo == geo and bool(self.map_ov.winfo_ismapped()) == visible:
+            return
+        if geo != self.prudent_geo:
+            self.map_ov.geometry(geo)
+            self.prudent_geo = geo
+        if signature != self.prudent_sig:
+            self.map_canvas.delete("all")
             dx, dy = rx_ref * 1.7, ry_ref * 1.7
-            for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
-                px, py = cx + sx * dx, cy + sy * dy
-                self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="", stipple="gray25")
-            self.map_canvas.create_oval(cx-rx_ref*1.15, cy-ry_ref*1.15, cx+rx_ref*1.15, cy+ry_ref*1.15, outline="red", width=2)
-            trouve = True
-        if trouve:
+            for cx, cy in zones:
+                for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    px, py = cx + sx * dx, cy + sy * dy
+                    self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="", stipple="gray25")
+            self.prudent_sig = signature
+        if visible:
             self.map_ov.deiconify()
         else:
             self.map_ov.withdraw()
