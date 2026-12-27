@@ -1,5 +1,5 @@
 """Overlay challenge Dofus (lecture d'écran uniquement, aucun clic envoyé au jeu)."""
-import base64, ctypes, os, sys, time, tkinter as tk
+import base64, ctypes, json, os, sys, time, tkinter as tk
 from pathlib import Path
 from tkinter import simpledialog
 import logging, platform, traceback
@@ -106,6 +106,46 @@ def depenses(vals):
     """PM dépensés dans le tour : somme des baisses (les gains sont ignorés)."""
     return sum(max(0, a - b) for a, b in zip(vals, vals[1:]))
 
+def ajuster_ellipse(points):
+    if len(points) < 20:
+        return None
+    centre = points.mean(axis=0)
+    echelle = max(1.0, np.abs(points - centre).max())
+    normalises = (points - centre) / echelle
+    x, y = normalises[:, 0], normalises[:, 1]
+    matrice = np.column_stack((x*x, y*y, x, y))
+    try:
+        a, b, c, d = np.linalg.lstsq(matrice, np.ones(len(points)), rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return None
+    if a <= 0 or b <= 0:
+        return None
+    cx, cy = -c / (2*a), -d / (2*b)
+    k = 1 + c*c / (4*a) + d*d / (4*b)
+    if k <= 0:
+        return None
+    rx, ry = echelle * np.sqrt(k/a), echelle * np.sqrt(k/b)
+    return centre[0] + echelle*cx, centre[1] + echelle*cy, rx, ry
+
+def ajuster_ellipse_contrainte(points, rx, ry):
+    if len(points) < 20 or rx <= 0 or ry <= 0:
+        return None
+    centre = points.mean(axis=0)
+    echelle = max(1.0, np.abs(points - centre).max())
+    normalises = (points - centre) / echelle
+    x, y = normalises[:, 0], normalises[:, 1]
+    rx_n, ry_n = rx / echelle, ry / echelle
+    a, b = 1 / (rx_n * rx_n), 1 / (ry_n * ry_n)
+    matrice = np.column_stack((x, y, np.ones(len(points))))
+    cible = -(a*x*x + b*y*y)
+    try:
+        c, d, _ = np.linalg.lstsq(matrice, cible, rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return None
+    cx, cy = -c / (2*a), -d / (2*b)
+    erreur = np.mean(np.abs(((x-cx)/rx_n)**2 + ((y-cy)/ry_n)**2 - 1))
+    return centre[0] + echelle*cx, centre[1] + echelle*cy, erreur
+
 def chiffre(img):
     f = forme(img)
     if f is None:
@@ -122,6 +162,7 @@ class App:
         DIGITS.mkdir(exist_ok=True); LOGOS.mkdir(exist_ok=True)
         self.root = tk.Tk(); self.root.title("Challenges")
         tk.Button(self.root, text="Relocaliser le jeu", command=lambda: self.cfg.clear()).pack(fill="x")
+        tk.Button(self.root, text="Sélectionner la zone de jeu", command=self.selection_zone).pack(fill="x")
         self.info = tk.Label(self.root, text="", width=42); self.info.pack()
         tk.Label(self.root, text="Ce que l'appli voit dans la zone PM :").pack()
         self.apercu = tk.Label(self.root); self.apercu.pack()
@@ -140,8 +181,36 @@ class App:
             u = ctypes.windll.user32
             h = u.GetParent(self.ov.winfo_id())
             u.SetWindowLongW(h, -20, u.GetWindowLongW(h, -20) | 0x80000 | 0x20 | 0x8000000)
+        self.map_ov = None
+        if sys.platform == "win32":
+            self.map_ov = tk.Toplevel(self.root)
+            self.map_ov.overrideredirect(True)
+            self.map_ov.attributes("-topmost", True, "-transparentcolor", "black", "-alpha", 0.8)
+            self.map_canvas = tk.Canvas(self.map_ov, bg="black", highlightthickness=0, bd=0)
+            self.map_canvas.pack(fill="both", expand=True)
+            self.map_ov.withdraw()
+            self.map_ov.update_idletasks()
+            u = ctypes.windll.user32
+            h = u.GetParent(self.map_ov.winfo_id())
+            u.SetWindowLongW(h, -20, u.GetWindowLongW(h, -20) | 0x80000 | 0x20 | 0x8000000)
         self.cfg, self.ref = {}, None
+        self.mon = None
         self.sct = mss.MSS()
+        self.zone_jeu = None
+        self.rayon_reference = (33.0, 16.5)
+        self.prudent_sig = None
+        self.prudent_sig_candidat = None
+        self.prudent_sig_compteur = 0
+        self.prudent_geo = None
+        self.selection_active = False
+        zone_path = BASE / "zone_jeu.json"
+        if zone_path.exists():
+            try:
+                zone = json.loads(zone_path.read_text(encoding="utf-8"))
+                if all(k in zone for k in ("x", "y", "width", "height")):
+                    self.zone_jeu = zone
+            except Exception:
+                log.error(traceback.format_exc())
         self.depart = self.precedent = self.etat = None
         self.absent, self.vu_challenge, self.dernier = 0, 0.0, 0.0
         self.actif, self.essai, self.perdu = None, 0.0, False
@@ -171,6 +240,7 @@ class App:
             ecrire(BASE / "debug.png", vu)
             if not ok:
                 continue
+            self.mon = mon
             e = pm[3]
             def zone(x, y, w, h):
                 return dict(left=mon["left"]+int(x), top=mon["top"]+int(y), width=int(w), height=int(h))
@@ -193,35 +263,62 @@ class App:
         self.root.after(250, self.tick)
 
     def analyse(self):
+        if self.selection_active:
+            return
         if not self.cfg:
             if time.time() - self.essai < 5:
                 return
             self.essai = time.time()
             if not self.localiser():
                 self.ov.withdraw()
+                if self.map_ov:
+                    self.map_ov.withdraw()
                 self.info.config(text="Jeu non repéré : attends ton tour en combat"); return
         if time.time() - self.dernier > 1.5:
             self.dernier = time.time()
             zone = self.grab(self.cfg["challenge"])
             # les deux bottes se ressemblent : on garde le logo le plus proche
             scores = {p.stem: cherche(zone, lire(p), (1.0, 0.9, 1.1))[0]
-                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png") if p.exists()}
+                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png", LOGOS / "ldv.png", LOGOS / "prudent.png") if p.exists()}
             log.info("Pictos : %s", {k: round(v, 3) for k, v in scores.items()})
             nom = min(scores, key=scores.get)
             if scores[nom] < 0.06:
                 if nom != self.actif:
                     self.depart = self.etat = None
+                    if self.map_ov:
+                        self.map_ov.withdraw()
                 self.actif, self.vu_challenge = nom, time.time()
         if time.time() - self.vu_challenge > 5:
             self.ov.withdraw(); self.depart = self.etat = None
+            if self.map_ov:
+                self.map_ov.withdraw()
             if time.time() - self.vu_challenge > 20:
                 self.perdu = False
             self.info.config(text="Aucun challenge reconnu"); return
+        if self.actif == "prudent":
+            if self.map_ov is None:
+                self.montrer("Prudent : ne termine pas adjacent à un ennemi", "#b3261e")
+            elif self.zone_jeu is None:
+                self.montrer("Prudent : sélectionne la zone de jeu", "#b3261e")
+            else:
+                self.ov.withdraw()
+                if not self.map_ov.winfo_ismapped():
+                    self.map_ov.deiconify()
+                self.analyser_prudent()
+            return
+        if self.actif == "ldv":
+            self.noter("Ligne de vue")
+            self.montrer("Reste en ligne de vue d'un ennemi", "#b3261e")
+            return
+        tour_adverse = self.absent >= 2
         ref, btn = self.ref, self.grab(self.cfg["tour"])
         if cv2.absdiff(ref, btn).mean() < 30:
             self.absent = 0
         else:
             self.absent += 1
+        if tour_adverse and self.absent == 0:
+            self.depart = None
+            self.precedent = None
         vue = self.grab(self.cfg["pm"])
         gros = cv2.resize(vue, None, fx=4, fy=4, interpolation=cv2.INTER_NEAREST)
         self.photo = tk.PhotoImage(data=base64.b64encode(cv2.imencode(".png", gros)[1].tobytes()))
@@ -267,6 +364,130 @@ class App:
             else:
                 self.noter(f"PM disponible {vals}")
                 self.montrer("👟 Utilise exactement 1 PM", "#1b7f3b")
+
+    def selection_zone(self):
+        if self.selection_active:
+            return
+        self.selection_active = True
+        self.ov.withdraw()
+        if self.map_ov:
+            self.map_ov.withdraw()
+        mon = self.mon or self.sct.monitors[1]
+        sel = tk.Toplevel(self.root)
+        sel.overrideredirect(True)
+        sel.attributes("-topmost", True, "-alpha", 0.45)
+        sel.geometry(f"{mon['width']}x{mon['height']}{mon['left']:+d}{mon['top']:+d}")
+        canvas = tk.Canvas(sel, bg="black", highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        canvas.create_text(mon["width"]//2, 40, text="Trace un rectangle autour de la carte Dofus — Échap pour annuler", fill="white", font=("Segoe UI", 18))
+        etat = {"debut": None, "rectangle": None}
+        def annuler(event=None):
+            self.selection_active = False
+            sel.destroy()
+        def press(event):
+            etat["debut"] = (event.x, event.y)
+            etat["rectangle"] = canvas.create_rectangle(event.x, event.y, event.x, event.y, outline="red", width=2)
+        def motion(event):
+            if etat["debut"] is None:
+                return
+            x0, y0 = etat["debut"]
+            canvas.coords(etat["rectangle"], x0, y0, event.x, event.y)
+        def release(event):
+            if etat["debut"] is None:
+                return
+            x0, y0 = etat["debut"]
+            x, y = min(x0, event.x), min(y0, event.y)
+            w, h = abs(event.x-x0), abs(event.y-y0)
+            if w < 50 or h < 50:
+                annuler()
+                return
+            self.zone_jeu = {"x": int(x), "y": int(y), "width": int(w), "height": int(h)}
+            (BASE / "zone_jeu.json").write_text(json.dumps(self.zone_jeu), encoding="utf-8")
+            self.selection_active = False
+            sel.destroy()
+            self.info.config(text="Zone de jeu enregistrée")
+        canvas.bind("<ButtonPress-1>", press)
+        canvas.bind("<B1-Motion>", motion)
+        canvas.bind("<ButtonRelease-1>", release)
+        canvas.bind("<Button-3>", annuler)
+        canvas.bind("<Escape>", annuler)
+        sel.update_idletasks()
+        canvas.focus_set()
+
+    def analyser_prudent(self):
+        if not self.mon:
+            return
+        img = self.grab(self.mon)
+        ox = oy = 0
+        if self.zone_jeu:
+            ox, oy = self.zone_jeu["x"], self.zone_jeu["y"]
+            img = img[oy:oy+self.zone_jeu["height"], ox:ox+self.zone_jeu["width"]]
+        b, g, r = cv2.split(img)
+        r16, g16, b16 = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
+        masque_original = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
+        masque = cv2.dilate(masque_original, np.ones((3, 3), np.uint8))
+        n, labels, _, _ = cv2.connectedComponentsWithStats(masque)
+        candidats = []
+        for i in range(1, n):
+            ys, xs = np.where((labels == i) & (masque_original > 0))
+            if len(xs) < 20:
+                continue
+            w, h = xs.max()-xs.min()+1, ys.max()-ys.min()+1
+            area = len(xs)
+            if area < 40 or w < 8 or h < 8 or not 0.3 < w / h < 6:
+                continue
+            if area / (w * h) > 0.4:
+                continue
+            points = np.column_stack((xs, ys))
+            candidats.append(points)
+        references = []
+        for points in candidats:
+            ajustement = ajuster_ellipse(points)
+            if ajustement is None:
+                continue
+            _, _, rx, ry = ajustement
+            if 20 < rx < 100 and 8 < ry < 50 and 1.2 < rx / ry < 4:
+                references.append((rx, ry))
+        if references:
+            references.sort(key=lambda r: r[0])
+            self.rayon_reference = references[len(references)//2]
+        rx_ref, ry_ref = self.rayon_reference
+        zones = []
+        for points in candidats:
+            ajustement = ajuster_ellipse_contrainte(points, rx_ref, ry_ref)
+            if ajustement is None:
+                continue
+            cx, cy, erreur = ajustement
+            if erreur > 0.4:
+                continue
+            if not (-50 < cx < img.shape[1] + 50 and -50 < cy < img.shape[0] + 50):
+                continue
+            cx += ox
+            cy += oy
+            zones.append((cx, cy))
+        signature = tuple(sorted((int(round(cx/5)*5), int(round(cy/5)*5)) for cx, cy in zones))
+        signature += (round(rx_ref), round(ry_ref))
+        if signature != self.prudent_sig_candidat:
+            self.prudent_sig_candidat = signature
+            self.prudent_sig_compteur = 1
+        else:
+            self.prudent_sig_compteur += 1
+        if signature != self.prudent_sig and self.prudent_sig_compteur < 3:
+            return
+        geo = f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}"
+        if signature == self.prudent_sig and self.prudent_geo == geo:
+            return
+        if geo != self.prudent_geo:
+            self.map_ov.geometry(geo)
+            self.prudent_geo = geo
+        if signature != self.prudent_sig:
+            self.map_canvas.delete("all")
+            dx, dy = rx_ref * 1.7, ry_ref * 1.7
+            for cx, cy in zones:
+                for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                    px, py = cx + sx * dx, cy + sy * dy
+                    self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="", stipple="gray25")
+            self.prudent_sig = signature
 
     def demander(self, img):
         """Affiche un chiffre inconnu à nommer (une seule fois par nombre)."""
