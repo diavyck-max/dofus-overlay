@@ -1,5 +1,5 @@
 """Overlay challenge Dofus (lecture d'écran uniquement, aucun clic envoyé au jeu)."""
-import base64, ctypes, os, sys, time, tkinter as tk
+import base64, ctypes, json, os, sys, time, tkinter as tk
 from pathlib import Path
 from tkinter import simpledialog
 import logging, platform, traceback
@@ -122,6 +122,7 @@ class App:
         DIGITS.mkdir(exist_ok=True); LOGOS.mkdir(exist_ok=True)
         self.root = tk.Tk(); self.root.title("Challenges")
         tk.Button(self.root, text="Relocaliser le jeu", command=lambda: self.cfg.clear()).pack(fill="x")
+        tk.Button(self.root, text="Sélectionner la zone de jeu", command=self.selection_zone).pack(fill="x")
         self.info = tk.Label(self.root, text="", width=42); self.info.pack()
         tk.Label(self.root, text="Ce que l'appli voit dans la zone PM :").pack()
         self.apercu = tk.Label(self.root); self.apercu.pack()
@@ -155,6 +156,16 @@ class App:
         self.cfg, self.ref = {}, None
         self.mon = None
         self.sct = mss.MSS()
+        self.zone_jeu = None
+        self.selection_active = False
+        zone_path = BASE / "zone_jeu.json"
+        if zone_path.exists():
+            try:
+                zone = json.loads(zone_path.read_text(encoding="utf-8"))
+                if all(k in zone for k in ("x", "y", "width", "height")):
+                    self.zone_jeu = zone
+            except Exception:
+                log.error(traceback.format_exc())
         self.depart = self.precedent = self.etat = None
         self.absent, self.vu_challenge, self.dernier = 0, 0.0, 0.0
         self.actif, self.essai, self.perdu = None, 0.0, False
@@ -207,6 +218,8 @@ class App:
         self.root.after(250, self.tick)
 
     def analyse(self):
+        if self.selection_active:
+            return
         if not self.cfg:
             if time.time() - self.essai < 5:
                 return
@@ -240,6 +253,8 @@ class App:
         if self.actif == "prudent":
             if self.map_ov is None:
                 self.montrer("Prudent : ne termine pas adjacent à un ennemi", "#b3261e")
+            elif self.zone_jeu is None:
+                self.montrer("Prudent : sélectionne la zone de jeu", "#b3261e")
             else:
                 self.ov.withdraw()
                 self.analyser_prudent()
@@ -303,10 +318,63 @@ class App:
                 self.noter(f"PM disponible {vals}")
                 self.montrer("👟 Utilise exactement 1 PM", "#1b7f3b")
 
+    def selection_zone(self):
+        if self.selection_active:
+            return
+        self.selection_active = True
+        self.ov.withdraw()
+        if self.map_ov:
+            self.map_ov.withdraw()
+        mon = self.mon or self.sct.monitors[1]
+        sel = tk.Toplevel(self.root)
+        sel.overrideredirect(True)
+        sel.attributes("-topmost", True, "-alpha", 0.45)
+        sel.geometry(f"{mon['width']}x{mon['height']}{mon['left']:+d}{mon['top']:+d}")
+        canvas = tk.Canvas(sel, bg="black", highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        canvas.create_text(mon["width"]//2, 40, text="Trace un rectangle autour de la carte Dofus — Échap pour annuler", fill="white", font=("Segoe UI", 18))
+        etat = {"debut": None, "rectangle": None}
+        def annuler(event=None):
+            self.selection_active = False
+            sel.destroy()
+        def press(event):
+            etat["debut"] = (event.x, event.y)
+            etat["rectangle"] = canvas.create_rectangle(event.x, event.y, event.x, event.y, outline="red", width=2)
+        def motion(event):
+            if etat["debut"] is None:
+                return
+            x0, y0 = etat["debut"]
+            canvas.coords(etat["rectangle"], x0, y0, event.x, event.y)
+        def release(event):
+            if etat["debut"] is None:
+                return
+            x0, y0 = etat["debut"]
+            x, y = min(x0, event.x), min(y0, event.y)
+            w, h = abs(event.x-x0), abs(event.y-y0)
+            if w < 50 or h < 50:
+                annuler()
+                return
+            self.zone_jeu = {"x": int(x), "y": int(y), "width": int(w), "height": int(h)}
+            (BASE / "zone_jeu.json").write_text(json.dumps(self.zone_jeu), encoding="utf-8")
+            self.selection_active = False
+            sel.destroy()
+            self.info.config(text="Zone de jeu enregistrée")
+        canvas.bind("<ButtonPress-1>", press)
+        canvas.bind("<B1-Motion>", motion)
+        canvas.bind("<ButtonRelease-1>", release)
+        canvas.bind("<Button-3>", annuler)
+        canvas.bind("<Escape>", annuler)
+        sel.update_idletasks()
+        canvas.focus_set()
+
     def analyser_prudent(self):
         if not self.mon:
             return
         img = self.grab(self.mon)
+        ox = oy = 0
+        if self.zone_jeu:
+            ox, oy = self.zone_jeu["x"], self.zone_jeu["y"]
+            img = img[oy:oy+self.zone_jeu["height"], ox:ox+self.zone_jeu["width"]]
         b, g, r = cv2.split(img)
         r16, g16, b16 = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
         masque = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
@@ -319,7 +387,9 @@ class App:
             x, y, w, h, area = stats[i]
             if area < 40 or w < 20 or h < 10 or not 1.4 < w / h < 4.5:
                 continue
-            cx, cy = cents[i]
+            if area / (w * h) > 0.4:
+                continue
+            cx, cy = cents[i][0] + ox, cents[i][1] + oy
             rx, ry = w * 0.65, h * 0.8
             self.map_canvas.create_oval(cx-rx, cy-ry, cx+rx, cy+ry, outline="red", width=2)
             dx, dy = w * 0.8, h * 0.95
