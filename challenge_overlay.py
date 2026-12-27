@@ -106,6 +106,27 @@ def depenses(vals):
     """PM dépensés dans le tour : somme des baisses (les gains sont ignorés)."""
     return sum(max(0, a - b) for a, b in zip(vals, vals[1:]))
 
+def ajuster_ellipse(points):
+    if len(points) < 20:
+        return None
+    centre = points.mean(axis=0)
+    echelle = max(1.0, np.abs(points - centre).max())
+    normalises = (points - centre) / echelle
+    x, y = normalises[:, 0], normalises[:, 1]
+    matrice = np.column_stack((x*x, y*y, x, y))
+    try:
+        a, b, c, d = np.linalg.lstsq(matrice, np.ones(len(points)), rcond=None)[0]
+    except np.linalg.LinAlgError:
+        return None
+    if a <= 0 or b <= 0:
+        return None
+    cx, cy = -c / (2*a), -d / (2*b)
+    k = 1 + c*c / (4*a) + d*d / (4*b)
+    if k <= 0:
+        return None
+    rx, ry = echelle * np.sqrt(k/a), echelle * np.sqrt(k/b)
+    return centre[0] + echelle*cx, centre[1] + echelle*cy, rx, ry
+
 def chiffre(img):
     f = forme(img)
     if f is None:
@@ -377,27 +398,34 @@ class App:
             img = img[oy:oy+self.zone_jeu["height"], ox:ox+self.zone_jeu["width"]]
         b, g, r = cv2.split(img)
         r16, g16, b16 = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
-        masque = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
-        masque = cv2.dilate(masque, np.ones((3, 3), np.uint8))
-        n, _, stats, cents = cv2.connectedComponentsWithStats(masque)
+        masque_original = ((r16 > 170) & (g16 > 20) & (g16 < 120) & (b16 < 80) & (r16 > g16 * 1.8)).astype(np.uint8) * 255
+        masque = cv2.dilate(masque_original, np.ones((3, 3), np.uint8))
+        n, labels, stats, cents = cv2.connectedComponentsWithStats(masque)
         self.map_ov.geometry(f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}")
         self.map_canvas.delete("all")
         trouve = False
         for i in range(1, n):
             x, y, w, h, area = stats[i]
-            if area < 40 or w < 20 or h < 10 or not 1.4 < w / h < 4.5:
+            if area < 40 or w < 20 or h < 10 or not 0.6 < w / h < 6:
                 continue
             if area / (w * h) > 0.4:
                 continue
-            cx, cy = cents[i][0] + ox, cents[i][1] + oy
-            rx, ry = w * 0.65, h * 0.8
-            self.map_canvas.create_oval(cx-rx, cy-ry, cx+rx, cy+ry, outline="red", width=2)
-            dx, dy = w * 0.8, h * 0.95
+            ys, xs = np.where((labels == i) & (masque_original > 0))
+            ajustement = ajuster_ellipse(np.column_stack((xs, ys)))
+            if ajustement is None:
+                continue
+            cx, cy, rx, ry = ajustement
+            if not (15 < rx < 250 and 5 < ry < 150 and 1.2 < rx / ry < 4):
+                continue
+            if not (-50 < cx < img.shape[1] + 50 and -50 < cy < img.shape[0] + 50):
+                continue
+            cx += ox
+            cy += oy
+            dx, dy = rx * 1.7, ry * 1.7
             for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
                 px, py = cx + sx * dx, cy + sy * dy
-                cw, ch = dx * 0.75, dy * 0.85
-                self.map_canvas.create_line(px-cw, py, px+cw, py, fill="red", width=2)
-                self.map_canvas.create_line(px, py-ch, px, py+ch, fill="red", width=2)
+                self.map_canvas.create_polygon(px, py-dy, px+dx, py, px, py+dy, px-dx, py, fill="red", outline="")
+            self.map_canvas.create_oval(cx-rx*1.15, cy-ry*1.15, cx+rx*1.15, cy+ry*1.15, outline="red", width=2)
             trouve = True
         if trouve:
             self.map_ov.deiconify()
