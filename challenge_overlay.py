@@ -205,7 +205,7 @@ class App:
             zone = self.grab(self.cfg["challenge"])
             # les deux bottes se ressemblent : on garde le logo le plus proche
             scores = {p.stem: cherche(zone, lire(p), (1.0, 0.9, 1.1))[0]
-                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png") if p.exists()}
+                      for p in (LOGOS / "zombie.png", LOGOS / "nomade.png", LOGOS / "ldv.png") if p.exists()}
             log.info("Pictos : %s", {k: round(v, 3) for k, v in scores.items()})
             nom = min(scores, key=scores.get)
             if scores[nom] < 0.06:
@@ -217,6 +217,10 @@ class App:
             if time.time() - self.vu_challenge > 20:
                 self.perdu = False
             self.info.config(text="Aucun challenge reconnu"); return
+        if self.actif == "ldv":
+            self.noter("Ligne de vue")
+            self.montrer("Reste en ligne de vue d'un ennemi", "#b3261e")
+            return
         ref, btn = self.ref, self.grab(self.cfg["tour"])
         if cv2.absdiff(ref, btn).mean() < 30:
             self.absent = 0
