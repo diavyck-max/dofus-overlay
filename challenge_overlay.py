@@ -199,6 +199,8 @@ class App:
         self.zone_jeu = None
         self.rayon_reference = (33.0, 16.5)
         self.prudent_sig = None
+        self.prudent_sig_candidat = None
+        self.prudent_sig_compteur = 0
         self.prudent_geo = None
         self.prudent_derniere_zone = 0.0
         self.selection_active = False
@@ -466,8 +468,15 @@ class App:
             self.prudent_derniere_zone = time.time()
         signature = tuple(sorted((int(round(cx/5)*5), int(round(cy/5)*5)) for cx, cy in zones))
         signature += (round(rx_ref), round(ry_ref))
+        if signature != self.prudent_sig_candidat:
+            self.prudent_sig_candidat = signature
+            self.prudent_sig_compteur = 1
+        else:
+            self.prudent_sig_compteur += 1
         visible = bool(zones)
-        if not visible and self.map_ov.winfo_ismapped() and time.time() - self.prudent_derniere_zone < 1.0:
+        if signature != self.prudent_sig and self.prudent_sig_compteur < 3:
+            return
+        if not visible and self.map_ov.winfo_ismapped() and time.time() - self.prudent_derniere_zone < 2.0:
             return
         geo = f"{self.mon['width']}x{self.mon['height']}{self.mon['left']:+d}{self.mon['top']:+d}"
         if signature == self.prudent_sig and self.prudent_geo == geo and bool(self.map_ov.winfo_ismapped()) == visible:
